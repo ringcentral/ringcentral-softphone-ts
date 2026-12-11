@@ -3,6 +3,16 @@ import EventEmitter from "node:events";
 
 import { afterEach, describe, expect, test, vi } from "vitest";
 
+const randomInt = vi.hoisted(() => vi.fn<(max: number) => number>());
+
+vi.mock("node:crypto", async (importOriginal) => {
+  const crypto = await importOriginal<typeof import("node:crypto")>();
+  return {
+    ...crypto,
+    randomInt: (max: number) => randomInt(max) ?? crypto.randomInt(max),
+  };
+});
+
 vi.mock("node:timers/promises", () => ({
   setTimeout: (delay: number) =>
     new Promise<void>((resolve) => {
@@ -11,6 +21,7 @@ vi.mock("node:timers/promises", () => ({
 }));
 
 import type InboundCallSession from "../src/call-session/inbound.js";
+import type { SoftphoneOptions } from "../src/index.js";
 import { type RtpPacket, SrtpSession } from "../src/rtp/index.js";
 import {
   InboundMessage,
@@ -75,6 +86,7 @@ const audioPacket: RtpPacket = {
 const createAnsweredSession = async ({
   inviteSdp = sdp(),
   ackSdp = "",
+  codec = "PCMU/8000" as SoftphoneOptions["codec"],
   request = vi.fn(async (_outbound: OutboundMessage) =>
     signalingMessage({
       subject: "ACK sip:1001@example.com SIP/2.0",
@@ -84,7 +96,7 @@ const createAnsweredSession = async ({
   ),
 } = {}) => {
   const signaling = createSignaling(request);
-  const softphone = createSoftphone(signaling);
+  const softphone = createSoftphone(signaling, { codec });
   const socket = createSocket();
   useSocket(socket);
   await registerSoftphone(softphone, signaling);
@@ -367,14 +379,251 @@ describe("CallSession lifecycle", () => {
     });
     first.once("finished", startSecond);
 
-    await vi.advanceTimersByTimeAsync(1);
+    await vi.advanceTimersByTimeAsync(20);
     expect(startSecond).toHaveBeenCalledOnce();
-    expect(
-      socket.send.mock.calls.map(([packet]) => remote.decrypt(packet)?.payload),
-    ).toEqual([firstClip, secondClip.subarray(0, 160)]);
+    const [firstPacket, secondPacket] = socket.send.mock.calls.map(
+      ([packet]) => remote.decrypt(packet)!,
+    );
+    expect(firstPacket.payload).toEqual(firstClip);
+    expect(secondPacket.payload).toEqual(secondClip.subarray(0, 160));
+    expect(secondPacket.header).toMatchObject({
+      marker: false,
+      timestamp: (firstPacket.header.timestamp + 160) % 2 ** 32,
+    });
     await session.hangup();
     await vi.advanceTimersByTimeAsync(20);
     expect(socket.send).toHaveBeenCalledTimes(2);
+    softphone.revoke();
+  });
+
+  test("reflects five minutes of idle time between completed clips in RTP", async () => {
+    vi.useFakeTimers();
+    const { session, request, socket, softphone } =
+      await createAnsweredSession();
+    request.mockResolvedValue(signalingMessage());
+    const remote = createRemoteSrtpSession(session.sdp);
+    socket.send.mockClear();
+
+    session.streamAudio(Buffer.alloc(160, 1));
+    await vi.advanceTimersByTimeAsync(0);
+    await vi.advanceTimersByTimeAsync(300_000);
+    session.streamAudio(Buffer.alloc(160, 2));
+    await vi.advanceTimersByTimeAsync(0);
+
+    const first = remote.decrypt(socket.send.mock.calls[0][0])!;
+    const second = remote.decrypt(socket.send.mock.calls[1][0])!;
+    expect(first.header.marker).toBe(false);
+    expect(second.header).toMatchObject({
+      marker: true,
+      timestamp: (first.header.timestamp + 2_400_000) % 2 ** 32,
+      sequenceNumber: (first.header.sequenceNumber + 1) % 65536,
+    });
+
+    await session.hangup();
+    softphone.revoke();
+  });
+
+  test("resumes with the next unsent frame and marks only the idle boundary", async () => {
+    vi.useFakeTimers();
+    const { session, request, socket, softphone } =
+      await createAnsweredSession();
+    request.mockResolvedValue(signalingMessage());
+    const remote = createRemoteSrtpSession(session.sdp);
+    const frames = [1, 2, 3].map((value) => Buffer.alloc(160, value));
+    socket.send.mockClear();
+
+    const streamer = session.streamAudio(Buffer.concat(frames));
+    await vi.advanceTimersByTimeAsync(0);
+    streamer.pause();
+    await vi.advanceTimersByTimeAsync(100);
+    expect(socket.send).toHaveBeenCalledTimes(1);
+
+    streamer.resume();
+    await vi.advanceTimersByTimeAsync(20);
+
+    const packets = socket.send.mock.calls.map(
+      ([packet]) => remote.decrypt(packet)!,
+    );
+    expect(packets.map(({ payload }) => payload)).toEqual(frames);
+    expect(packets.map(({ header }) => header.marker)).toEqual([
+      false,
+      true,
+      false,
+    ]);
+    expect(
+      packets.map(
+        ({ header }) => (header.timestamp - packets[0].header.timestamp) >>> 0,
+      ),
+    ).toEqual([0, 800, 960]);
+
+    await session.hangup();
+    softphone.revoke();
+  });
+
+  test("retains planned time through jitter and skips expired audio slots", async () => {
+    vi.useFakeTimers();
+    // Advance the presentation clock while timer callbacks are held.
+    const epoch = Date.now();
+    let clockAdvance = 0;
+    vi.spyOn(performance, "now").mockImplementation(
+      () => Date.now() - epoch + clockAdvance,
+    );
+    const { session, request, socket, softphone } =
+      await createAnsweredSession();
+    request.mockResolvedValue(signalingMessage());
+    const remote = createRemoteSrtpSession(session.sdp);
+    const frames = [1, 2, 3, 4, 5, 6].map((value) => Buffer.alloc(160, value));
+    socket.send.mockClear();
+
+    const streamer = session.streamAudio(Buffer.concat(frames));
+    const followUp = Buffer.alloc(160, 7);
+    const finished = vi.fn(() => session.streamAudio(followUp));
+    streamer.once("finished", finished);
+    await vi.advanceTimersByTimeAsync(0);
+
+    clockAdvance = 7;
+    await vi.advanceTimersByTimeAsync(20);
+    expect(socket.send).toHaveBeenCalledTimes(2);
+
+    clockAdvance = 47;
+    await vi.advanceTimersByTimeAsync(13);
+    expect(socket.send).toHaveBeenCalledTimes(3);
+
+    clockAdvance = 67;
+    await vi.advanceTimersByTimeAsync(20);
+    expect(finished).toHaveBeenCalledOnce();
+    await vi.advanceTimersByTimeAsync(1);
+
+    const packets = socket.send.mock.calls.map(
+      ([packet]) => remote.decrypt(packet)!,
+    );
+    expect(packets.map(({ payload }) => payload)).toEqual([
+      frames[0],
+      frames[1],
+      frames[4],
+      followUp,
+    ]);
+    const first = packets[0].header;
+    expect(
+      packets.map(({ header }) => (header.timestamp - first.timestamp) >>> 0),
+    ).toEqual([0, 160, 640, 960]);
+    expect(
+      packets.map(
+        ({ header }) => (header.sequenceNumber - first.sequenceNumber) & 0xffff,
+      ),
+    ).toEqual([0, 1, 2, 3]);
+    expect(packets.map(({ header }) => header.marker)).toEqual([
+      false,
+      false,
+      false,
+      false,
+    ]);
+
+    await session.hangup();
+    softphone.revoke();
+  });
+
+  test.each([
+    ["PCMU/8000", 0, 160, 160],
+    ["OPUS/16000", 109, 640, 320],
+    ["OPUS/48000/2", 111, 3840, 960],
+  ] as const)(
+    "advances and wraps the %s RTP clock",
+    async (codec, payloadType, packetSize, ticks) => {
+      vi.useFakeTimers();
+      randomInt
+        .mockReturnValueOnce(65535)
+        .mockReturnValueOnce(2 ** 32 - ticks)
+        .mockReturnValueOnce(123);
+      const inviteSdp = sdp().replace("RTP/SAVP 0", `RTP/SAVP ${payloadType}`);
+      const { session, request, socket, softphone } =
+        await createAnsweredSession({ codec, inviteSdp });
+      request.mockResolvedValue(signalingMessage());
+      const remote = createRemoteSrtpSession(session.sdp);
+      socket.send.mockClear();
+
+      session.streamAudio(Buffer.alloc(3 * packetSize));
+      await vi.advanceTimersByTimeAsync(40);
+
+      const packets = socket.send.mock.calls.map(
+        ([packet]) => remote.decrypt(packet)!,
+      );
+      expect(packets.map(({ header }) => header.payloadType)).toEqual([
+        payloadType,
+        payloadType,
+        payloadType,
+      ]);
+      expect(packets.map(({ header }) => header.timestamp)).toEqual([
+        2 ** 32 - ticks,
+        0,
+        ticks,
+      ]);
+      expect(packets.map(({ header }) => header.sequenceNumber)).toEqual([
+        65535, 0, 1,
+      ]);
+
+      await session.hangup();
+      softphone.revoke();
+    },
+  );
+
+  test("keeps a fixed RTP clock origin when the first scheduled slot expires", async () => {
+    vi.useFakeTimers();
+    const clock = vi.spyOn(performance, "now").mockReturnValue(0);
+    randomInt
+      .mockReturnValueOnce(1)
+      .mockReturnValueOnce(123)
+      .mockReturnValueOnce(456);
+    const { session, request, socket, softphone } =
+      await createAnsweredSession();
+    request.mockResolvedValue(signalingMessage());
+    const remote = createRemoteSrtpSession(session.sdp);
+    const expired = Buffer.alloc(160, 1);
+    const current = Buffer.alloc(160, 2);
+    socket.send.mockClear();
+
+    session.streamAudio(Buffer.concat([expired, current]));
+    clock.mockReturnValue(20);
+    await vi.advanceTimersByTimeAsync(0);
+
+    const [packet] = socket.send.mock.calls.map(
+      ([data]) => remote.decrypt(data)!,
+    );
+    expect(packet.header).toMatchObject({
+      marker: false,
+      sequenceNumber: 1,
+      timestamp: 283,
+    });
+    expect(packet.payload).toEqual(current);
+
+    await session.hangup();
+    softphone.revoke();
+  });
+
+  test("quantizes fractional clip starts from one clock origin", async () => {
+    vi.useFakeTimers();
+    const clock = vi.spyOn(performance, "now").mockReturnValue(0);
+    const { session, request, socket, softphone } =
+      await createAnsweredSession();
+    request.mockResolvedValue(signalingMessage());
+    const remote = createRemoteSrtpSession(session.sdp);
+    socket.send.mockClear();
+
+    for (const time of [0, 20.06, 40.12]) {
+      clock.mockReturnValue(time);
+      session.streamAudio(Buffer.alloc(160));
+      await vi.advanceTimersByTimeAsync(0);
+    }
+
+    const packets = socket.send.mock.calls.map(
+      ([packet]) => remote.decrypt(packet)!,
+    );
+    const firstTimestamp = packets[0].header.timestamp;
+    expect(
+      packets.map(({ header }) => (header.timestamp - firstTimestamp) >>> 0),
+    ).toEqual([0, 160, 321]);
+
+    await session.hangup();
     softphone.revoke();
   });
 
@@ -398,7 +647,7 @@ describe("CallSession lifecycle", () => {
     );
     expect(fixture.session.sdp).toBe(heldSdp);
     fixture.session.streamAudio(Buffer.alloc(160, 1));
-    await vi.advanceTimersByTimeAsync(0);
+    await vi.advanceTimersByTimeAsync(20);
     const after = remote.decrypt(fixture.socket.send.mock.calls[1][0]);
     expect(after?.payload).toEqual(Buffer.alloc(160, 1));
     expect(after?.header).toMatchObject({

@@ -8,6 +8,8 @@ import * as DTMF from "../dtmf.js";
 import { type RtpHeader, type RtpPacket, SrtpSession } from "../rtp/index.js";
 import type { DtmfChar, StreamerEventMap } from "../types.js";
 
+const audioFrameDuration = 20;
+
 const isAudioDtmfPayload = (payload: Buffer) =>
   payload.length === 4 &&
   payload[0] < DTMF.phoneChars.length &&
@@ -133,6 +135,9 @@ export class MediaTransport {
   private srtpSession?: SrtpSession;
   private sequenceNumber = randomInt(2 ** 16);
   private timestamp = randomInt(2 ** 32);
+  private audioTimeOrigin?: number;
+  private nextAudioTime?: number;
+  private audioMarkerAfter?: number;
   private ssrc = randomInt(2 ** 32);
   private started = false;
   private remoteDirection = "a=sendrecv";
@@ -286,21 +291,55 @@ export class MediaTransport {
     }
   }
 
-  public sendAudio(pcm: Buffer) {
+  public planAudioStart() {
+    const now = performance.now();
+    this.audioTimeOrigin ??= now;
+    return {
+      presentationTime: Math.max(now, this.nextAudioTime ?? now),
+      marker:
+        this.audioMarkerAfter !== undefined && now > this.audioMarkerAfter,
+    };
+  }
+
+  public endExpiredAudio(endTime: number) {
+    if (this.audioMarkerAfter !== undefined) {
+      this.audioMarkerAfter = endTime;
+    }
+  }
+
+  private audioTicks(time: number, origin: number) {
+    return Math.round(
+      ((time - origin) * this.codec.timestampInterval) / audioFrameDuration,
+    );
+  }
+
+  public sendAudio(
+    pcm: Buffer,
+    presentationTime = this.nextAudioTime ?? performance.now(),
+    marker = false,
+  ) {
     if (!this.ready()) {
       return;
     }
     const payload = this.encoder.encode(pcm);
+    this.audioTimeOrigin ??= presentationTime;
+    const origin = this.audioTimeOrigin;
+    const elapsedTicks =
+      this.audioTicks(presentationTime, origin) -
+      this.audioTicks(this.nextAudioTime ?? origin, origin);
+    const timestamp = (this.timestamp + elapsedTicks) % 2 ** 32;
     const header: RtpHeader = {
-      marker: false,
+      marker,
       payloadType: this.codec.id,
       sequenceNumber: this.sequenceNumber,
-      timestamp: this.timestamp,
+      timestamp,
       ssrc: this.ssrc,
     };
     this.send(this.srtpSession!.encrypt(payload, header));
     this.sequenceNumber = (this.sequenceNumber + 1) % 65536;
-    this.timestamp = (this.timestamp + this.codec.timestampInterval) % 2 ** 32;
+    this.timestamp = (timestamp + this.codec.timestampInterval) % 2 ** 32;
+    this.nextAudioTime = presentationTime + audioFrameDuration;
+    this.audioMarkerAfter = this.nextAudioTime;
   }
 
   public dispose() {
@@ -355,7 +394,7 @@ export class Streamer extends EventEmitter<StreamerEventMap> {
     this.cancelTimeout();
     this.buffer = this.originalBuffer;
     this.paused = false;
-    this.schedulePacket();
+    this.beginPlayback();
   }
 
   public stop() {
@@ -378,7 +417,7 @@ export class Streamer extends EventEmitter<StreamerEventMap> {
       return;
     }
     this.paused = false;
-    this.schedulePacket();
+    this.beginPlayback();
   }
 
   public get finished() {
@@ -390,14 +429,27 @@ export class Streamer extends EventEmitter<StreamerEventMap> {
     this.timeout = undefined;
   }
 
-  private schedulePacket(delay = 0) {
-    const timeout = setTimeout(() => {
-      if (this.timeout !== timeout) {
-        return;
-      }
-      this.timeout = undefined;
-      this.sendPacket();
-    }, delay);
+  private beginPlayback() {
+    if (this.finished) {
+      this.schedulePacket(performance.now());
+      return;
+    }
+    const { presentationTime, marker } = this.media.planAudioStart();
+    this.schedulePacket(presentationTime, marker);
+  }
+
+  private schedulePacket(presentationTime: number, marker = false) {
+    const delay = Math.ceil(presentationTime - performance.now());
+    const timeout = setTimeout(
+      () => {
+        if (this.timeout !== timeout) {
+          return;
+        }
+        this.timeout = undefined;
+        this.sendPacket(presentationTime, marker);
+      },
+      Math.max(0, delay),
+    );
     this.timeout = timeout;
   }
 
@@ -406,7 +458,7 @@ export class Streamer extends EventEmitter<StreamerEventMap> {
     this.emit("finished");
   }
 
-  private sendPacket() {
+  private sendPacket(presentationTime: number, marker: boolean) {
     if (this.paused || this.media.disposed) {
       return;
     }
@@ -414,16 +466,38 @@ export class Streamer extends EventEmitter<StreamerEventMap> {
       this.finish();
       return;
     }
+    const elapsed = performance.now() - presentationTime;
+    if (elapsed < 0) {
+      this.schedulePacket(presentationTime, marker);
+      return;
+    }
 
-    this.media.sendAudio(this.buffer.subarray(0, this.media.packetSize));
-    this.buffer = this.buffer.subarray(this.media.packetSize);
+    const expiredFrames = Math.max(0, Math.floor(elapsed / audioFrameDuration));
+    const packetSize = this.media.packetSize;
+    const frameTime = presentationTime + expiredFrames * audioFrameDuration;
+    this.buffer = this.buffer.subarray(expiredFrames * packetSize);
+    if (this.finished) {
+      // This wakeup was part of active playback, even when its buffer is spent.
+      if (!marker) {
+        this.media.endExpiredAudio(frameTime + audioFrameDuration);
+      }
+      this.finish();
+      return;
+    }
+
+    this.media.sendAudio(
+      this.buffer.subarray(0, packetSize),
+      frameTime,
+      marker,
+    );
+    this.buffer = this.buffer.subarray(packetSize);
     if (this.media.disposed) {
       return;
     }
     if (this.finished) {
       this.finish();
     } else {
-      this.schedulePacket(20);
+      this.schedulePacket(frameTime + audioFrameDuration);
     }
   }
 }

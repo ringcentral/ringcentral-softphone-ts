@@ -47,14 +47,14 @@ callSession.once("disposed", () => output.close());
 ## Stream audio
 
 Pass a complete raw audio buffer in the selected codec's input format.
-Streaming starts automatically on the next event-loop turn, so a `finished`
+Streaming starts automatically at the first available audio slot. A `finished`
 listener attached immediately after `streamAudio()` also observes short input.
 
 ```ts
 import fs from "node:fs";
 
 const streamer = callSession.streamAudio(fs.readFileSync("audio.raw"));
-streamer.once("finished", () => console.log("Audio sent"));
+streamer.once("finished", () => console.log("Playback finished"));
 ```
 
 A call allows one streamer at a time. A second `streamAudio()` or a `start()`
@@ -90,6 +90,12 @@ streamer.start(); // restart from the beginning
 ```
 
 Pause streaming while the call is on hold, then resume after unholding.
+
+Audio stays on the call’s RTP timeline across pauses and gaps between clips.
+A frame sent late keeps its planned timestamp while its 20 ms slot is still
+open. When the entire slot has passed, the SDK skips the frame so playback can
+stay on schedule. The `finished` event covers the whole buffer, including any
+frames skipped this way.
 
 ## Send DTMF
 

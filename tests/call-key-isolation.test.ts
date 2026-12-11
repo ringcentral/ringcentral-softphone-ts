@@ -4,7 +4,7 @@ import { once } from "node:events";
 import { afterEach, expect, test, vi } from "vitest";
 
 import * as DTMF from "../src/dtmf.js";
-import { type RtpHeader, SrtpSession } from "../src/rtp/index.js";
+import { SrtpSession } from "../src/rtp/index.js";
 import type { OutboundMessage } from "../src/sip-message.js";
 import { SipTransport } from "../src/sip-transport.js";
 import type { CallSession } from "../src/types.js";
@@ -125,20 +125,6 @@ const expectMedia = (packets: Buffer[], peer: SrtpSession) => {
   return audio!.header;
 };
 
-const expectNextMedia = async (
-  call: TestCall,
-  peer: SrtpSession,
-  previous: RtpHeader,
-) => {
-  const next = expectMedia(await sendMedia(call), peer);
-  expect(next).toMatchObject({
-    ssrc: previous.ssrc,
-    sequenceNumber: (previous.sequenceNumber + 7) % 65536,
-    timestamp: (previous.timestamp + 960) % 2 ** 32,
-  });
-  return next;
-};
-
 test.each([
   ["inbound", "inbound"],
   ["outbound", "outbound"],
@@ -216,7 +202,19 @@ test.each(["inbound", "outbound"] as const)(
     });
     call.socket.emit("message", incoming);
     expect(received).toHaveBeenCalledOnce();
+    let now = 0;
+    vi.spyOn(performance, "now").mockImplementation(() => now);
     let previous = expectMedia(await sendMedia(call), peer);
+    const expectNextMedia = async () => {
+      now += 120;
+      const next = expectMedia(await sendMedia(call), peer);
+      expect(next).toMatchObject({
+        ssrc: previous.ssrc,
+        sequenceNumber: (previous.sequenceNumber + 7) % 65536,
+        timestamp: (previous.timestamp + 1760) % 2 ** 32,
+      });
+      previous = next;
+    };
     try {
       for (const held of [true, false]) {
         if (held) await call.session.hold();
@@ -224,7 +222,7 @@ test.each(["inbound", "outbound"] as const)(
         const offer = phone.request.mock.calls.at(-1)![0];
         expect(offer.body).toContain(held ? "a=sendonly" : "a=sendrecv");
         expect(advertisedKey(offer.body)).toBe(call.key);
-        previous = await expectNextMedia(call, peer, previous);
+        await expectNextMedia();
       }
       const unhold = phone.request.mock.calls.at(-1)![0];
 
@@ -238,7 +236,7 @@ test.each(["inbound", "outbound"] as const)(
       const answer = phone.signaling.send.mock.calls.at(-1)![0];
       expect(answer.statusCode).toBe(200);
       expect(advertisedKey(answer.body)).toBe(call.key);
-      previous = await expectNextMedia(call, peer, previous);
+      await expectNextMedia();
       expect(
         call.socket.send.mock.calls.every(
           ([, port, ip]) => port === 5000 && ip === "192.0.2.20",
@@ -257,7 +255,7 @@ test.each(["inbound", "outbound"] as const)(
       expect(reconcile.method).toBe("INVITE");
       expect(advertisedKey(reconcile.body)).toBe(call.key);
       expect(reconcile.body).toBe(unhold.body);
-      await expectNextMedia(call, peer, previous);
+      await expectNextMedia();
       call.socket.emit("message", incoming);
       expect(received).toHaveBeenCalledOnce();
       expect(dgram.createSocket).toHaveBeenCalledOnce();

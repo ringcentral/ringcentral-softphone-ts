@@ -152,7 +152,7 @@ format selected by the constructor's `codec` option:
 import fs from "node:fs";
 
 const streamer = callSession.streamAudio(fs.readFileSync("audio.raw"));
-streamer.once("finished", () => console.log("Audio sent"));
+streamer.once("finished", () => console.log("Playback finished"));
 ```
 
 Streaming starts automatically. Use `pause()`, `resume()`, `stop()`, and `start()`
@@ -162,6 +162,11 @@ different streamer throws synchronously. Start the next clip from a `finished`
 listener, or call `stop()` before replacing the current clip. To play clips
 simultaneously, mix their PCM first and stream the result as one buffer in the
 selected codec's input format.
+
+A resumed or new clip accounts for idle time on the call. During playback, if
+a timer runs late enough that a frame’s entire 20 ms slot has passed, the SDK
+skips that frame so later audio stays on schedule. The `finished` event means
+the streamer has processed the clip, including any skipped frames.
 
 The SDK does not resample or convert files. RingCentral calls do not guarantee
 end-to-end stereo separation. See the

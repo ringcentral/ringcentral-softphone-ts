@@ -18,6 +18,9 @@ A call state that isolates peer audio in both directions until unhold restores b
 The per-call channel that owns the bound UDP and SRTP lifecycle carrying audio and DTMF between the Softphone SDK and the remote peer.
 _Avoid_: Media session
 
+**RTP timeline**:
+The media transport's schedule of when SDK-generated outbound audio frames and DTMF events are meant to play. Caller-supplied RTP packets carry timestamps set by the caller.
+
 **Local SRTP key**:
 Secret key material used to encrypt and authenticate outgoing audio and DTMF for a single call.
 
@@ -34,5 +37,5 @@ An INVITE associated with an established call session that requests a signaling 
 A mutable SIP request or response exchanged through the SIP signaling connection.
 
 **Streamer**:
-A controller that sends one codec-formatted audio buffer through a call's media transport at the required pace.
+A controller that sends one codec-formatted audio buffer through a call's media transport at the required pace. A call has one streamer at a time, and a paused streamer keeps its place until it finishes or is stopped.
 _Avoid_: Player
