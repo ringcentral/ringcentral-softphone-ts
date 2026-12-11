@@ -36,6 +36,31 @@ const CALLEE_SEQUENCE = "90*";
 const INTER_CHARACTER_DELAY_MS = 500;
 const EXCHANGE_DEADLINE_MS = 30_000;
 
+const withinDeadline = async <T>(
+  phase: string,
+  timeoutMs: number,
+  operation: (signal: AbortSignal) => Promise<T>,
+) => {
+  const controller = new AbortController();
+  let timer: NodeJS.Timeout | undefined;
+  const deadline = new Promise<never>((_resolve, reject) => {
+    timer = setTimeout(
+      () => reject(new Error(`${phase} exceeded its ${timeoutMs} ms deadline`)),
+      timeoutMs,
+    );
+  });
+
+  try {
+    return await Promise.race([
+      Promise.resolve().then(() => operation(controller.signal)),
+      deadline,
+    ]);
+  } finally {
+    clearTimeout(timer);
+    controller.abort();
+  }
+};
+
 const hangUpBestEffort = async (session: CallSession | undefined) => {
   if (session === undefined) {
     return;
@@ -62,28 +87,34 @@ const onLiveCall = async (
   let callFinished = false;
 
   try {
-    await Promise.all([caller.register(), callee.register()]);
+    const [inbound, outbound] = await withinDeadline(
+      "Softphone registration and call setup",
+      EXCHANGE_DEADLINE_MS,
+      async (signal) => {
+        await Promise.all([caller.register(), callee.register()]);
+        signal.throwIfAborted();
 
-    const signal = AbortSignal.timeout(EXCHANGE_DEADLINE_MS);
-    const inboundAnswered = async () => {
-      const [invite] = (await once(callee, "invite", { signal })) as [
-        InboundInvite,
-      ];
-      inboundSession = await callee.answer(invite);
-      return inboundSession;
-    };
-    const outboundAnswered = async () => {
-      const outbound = await caller.call(calleeOptions.username);
-      outboundSession = outbound;
-      await once(outbound, "answered", { signal });
-      return outbound;
-    };
-    const [inbound, outbound] = await Promise.all([
-      inboundAnswered(),
-      outboundAnswered(),
-    ]);
+        const inboundAnswered = async () => {
+          const [invite] = (await once(callee, "invite", { signal })) as [
+            InboundInvite,
+          ];
+          signal.throwIfAborted();
+          inboundSession = await callee.answer(invite);
+          return inboundSession;
+        };
+        const outboundAnswered = async () => {
+          outboundSession = await caller.call(calleeOptions.username);
+          await once(outboundSession, "answered", { signal });
+          return outboundSession;
+        };
+        return Promise.all([inboundAnswered(), outboundAnswered()]);
+      },
+    );
 
-    await verify(outbound, inbound);
+    // Leave time for the disposal wait and cleanup within the test deadline.
+    await withinDeadline("DTMF and audio verification", 45_000, () =>
+      verify(outbound, inbound),
+    );
 
     const disposalSignal = AbortSignal.timeout(EXCHANGE_DEADLINE_MS);
     await Promise.all([
