@@ -47,38 +47,62 @@ const hangUpBestEffort = async (session: CallSession | undefined) => {
   }
 };
 
+const onLiveCall = async (
+  verify: (
+    outbound: OutboundCallSession,
+    inbound: CallSession,
+  ) => Promise<void>,
+) => {
+  const callerOptions = sipConfigFromPrefix("SIP_A");
+  const calleeOptions = sipConfigFromPrefix("SIP_B");
+  const caller = new Softphone(callerOptions);
+  const callee = new Softphone(calleeOptions);
+  let outboundSession: OutboundCallSession | undefined;
+  let inboundSession: CallSession | undefined;
+  let callFinished = false;
+
+  try {
+    await Promise.all([caller.register(), callee.register()]);
+
+    const signal = AbortSignal.timeout(EXCHANGE_DEADLINE_MS);
+    const inboundAnswered = async () => {
+      const [invite] = (await once(callee, "invite", { signal })) as [
+        InboundInvite,
+      ];
+      inboundSession = await callee.answer(invite);
+      return inboundSession;
+    };
+    const outboundAnswered = async () => {
+      const outbound = await caller.call(calleeOptions.username);
+      outboundSession = outbound;
+      await once(outbound, "answered", { signal });
+      return outbound;
+    };
+    const [inbound, outbound] = await Promise.all([
+      inboundAnswered(),
+      outboundAnswered(),
+    ]);
+
+    await verify(outbound, inbound);
+
+    const outboundDisposed = once(outbound, "disposed");
+    const inboundDisposed = once(inbound, "disposed");
+    await outbound.hangup();
+    await Promise.all([outboundDisposed, inboundDisposed]);
+    callFinished = true;
+  } finally {
+    if (!callFinished) {
+      await hangUpBestEffort(outboundSession);
+      await hangUpBestEffort(inboundSession);
+    }
+    caller.revoke();
+    callee.revoke();
+  }
+};
+
 describe("E2E call DTMF", () => {
-  test("exchanges DTMF before, during and after playback on a real call", async () => {
-    const callerOptions = sipConfigFromPrefix("SIP_A");
-    const calleeOptions = sipConfigFromPrefix("SIP_B");
-    const caller = new Softphone(callerOptions);
-    const callee = new Softphone(calleeOptions);
-    let outboundSession: OutboundCallSession | undefined;
-    let inboundSession: CallSession | undefined;
-    let callFinished = false;
-
-    try {
-      await Promise.all([caller.register(), callee.register()]);
-
-      const signal = AbortSignal.timeout(EXCHANGE_DEADLINE_MS);
-      const inboundAnswered = async () => {
-        const [invite] = (await once(callee, "invite", { signal })) as [
-          InboundInvite,
-        ];
-        inboundSession = await callee.answer(invite);
-        return inboundSession;
-      };
-      const outboundAnswered = async () => {
-        const outbound = await caller.call(calleeOptions.username);
-        outboundSession = outbound;
-        await once(outbound, "answered", { signal });
-        return outbound;
-      };
-      const [inbound, outbound] = await Promise.all([
-        inboundAnswered(),
-        outboundAnswered(),
-      ]);
-
+  test("caller and callee exchange simultaneous DTMF in a real call", async () => {
+    await onLiveCall(async (outbound, inbound) => {
       let callerReceived = "";
       let calleeReceived = "";
       let callerSequenceReceived = false;
@@ -137,15 +161,30 @@ describe("E2E call DTMF", () => {
       } finally {
         clearTimeout(deadlineTimer);
       }
+    });
+  }, 120000);
 
+  test("exchanges DTMF before, during and after playback on a real call", async () => {
+    await onLiveCall(async (outbound, inbound) => {
       let receivedAudio: Buffer[] = [];
       inbound.on("audio", (audio) => receivedAudio.push(audio));
+      let calleeReceived = "";
       let chunksAtDuringDigit: number | undefined;
       inbound.on("dtmf", (digit) => {
-        if (digit === "3") {
+        calleeReceived += digit;
+        if (digit === "1") {
           chunksAtDuringDigit = receivedAudio.length;
         }
       });
+      const expectDigits = async (digits: string) => {
+        await expect
+          .poll(() => calleeReceived, { timeout: EXCHANGE_DEADLINE_MS })
+          .toBe(digits);
+      };
+
+      outbound.sendDTMF("3");
+      await expectDigits("3");
+      await sleep(250);
       const firstTone = generateTone(440);
       let firstClipFinished = false;
       outbound
@@ -159,10 +198,8 @@ describe("E2E call DTMF", () => {
         })
         .toBeGreaterThan(0);
       expect(firstClipFinished).toBe(false);
-      outbound.sendDTMF("3");
-      await expect
-        .poll(() => calleeReceived, { timeout: EXCHANGE_DEADLINE_MS })
-        .toBe(`${CALLER_SEQUENCE}3`);
+      outbound.sendDTMF("1");
+      await expectDigits("31");
       expect(chunksAtDuringDigit).toBeGreaterThan(0);
       const chunksBeforeDigit = chunksAtDuringDigit!;
       await expect
@@ -183,10 +220,8 @@ describe("E2E call DTMF", () => {
       expectRecognizedTone(analyzeTone(receivedAudio), 440);
 
       await sleep(500);
-      outbound.sendDTMF("4");
-      await expect
-        .poll(() => calleeReceived, { timeout: EXCHANGE_DEADLINE_MS })
-        .toBe(`${CALLER_SEQUENCE}34`);
+      outbound.sendDTMF("#");
+      await expectDigits("31#");
       receivedAudio = [];
       let secondClipFinished = false;
       outbound.streamAudio(generateTone(880)).once("finished", () => {
@@ -201,21 +236,7 @@ describe("E2E call DTMF", () => {
         })
         .toBeGreaterThanOrEqual(minNonSilentSeconds);
       expectRecognizedTone(analyzeTone(receivedAudio), 880);
-      expect(calleeReceived).toBe(`${CALLER_SEQUENCE}34`);
-      expect(callerReceived).toBe(CALLEE_SEQUENCE);
-
-      const outboundDisposed = once(outbound, "disposed");
-      const inboundDisposed = once(inbound, "disposed");
-      await outbound.hangup();
-      await Promise.all([outboundDisposed, inboundDisposed]);
-      callFinished = true;
-    } finally {
-      if (!callFinished) {
-        await hangUpBestEffort(outboundSession);
-        await hangUpBestEffort(inboundSession);
-      }
-      caller.revoke();
-      callee.revoke();
-    }
+      expect(calleeReceived).toBe("31#");
+    });
   }, 120000);
 });
