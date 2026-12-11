@@ -31,6 +31,10 @@ retains its key through hold/unhold, supported media destination updates, and SI
 signaling recovery. Exposure of one call's key does not expose other calls' keys,
 but it can expose that call's captured outgoing media.
 
+Audio frames and DTMF share the outbound RTP timeline. Each DTMF digit reserves
+100 ms, and an active streamer continues with its next unsent frame after the
+digit. The previous payload clock determines the timestamp at a rate switch.
+
 ## Established-call re-INVITEs
 
 An INVITE whose exact Call-ID matches a tracked established inbound or outbound

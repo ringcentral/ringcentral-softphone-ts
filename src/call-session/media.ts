@@ -134,9 +134,10 @@ export class MediaTransport {
   private remotePort?: number;
   private srtpSession?: SrtpSession;
   private sequenceNumber = randomInt(2 ** 16);
-  private timestamp = randomInt(2 ** 32);
-  private audioTimeOrigin?: number;
-  private nextAudioTime?: number;
+  private timestampOrigin = randomInt(2 ** 32);
+  private presentationOrigin?: number;
+  private ticksPerMillisecond?: number;
+  private nextMediaTime?: number;
   private audioMarkerAfter?: number;
   private ssrc = randomInt(2 ** 32);
   private started = false;
@@ -248,8 +249,14 @@ export class MediaTransport {
     if (!this.ready()) {
       return;
     }
-    const timestamp = this.timestamp;
-    for (const [index, payload] of DTMF.charToPayloads(char).entries()) {
+    const payloads = DTMF.charToPayloads(char);
+    const now = performance.now();
+    const presentationTime = Math.max(now, this.nextMediaTime ?? now);
+    const timestamp = this.timestampAt(
+      presentationTime,
+      DTMF.ticksPerMillisecond,
+    );
+    for (const [index, payload] of payloads.entries()) {
       const header: RtpHeader = {
         marker: index === 0,
         payloadType: 101,
@@ -260,7 +267,11 @@ export class MediaTransport {
       this.send(this.srtpSession!.encrypt(payload, header));
       this.sequenceNumber = (this.sequenceNumber + 1) % 65536;
     }
-    this.timestamp = (this.timestamp + 800) % 2 ** 32;
+    this.nextMediaTime = presentationTime + DTMF.duration;
+    if (this.audioMarkerAfter === presentationTime) {
+      this.audioMarkerAfter = this.nextMediaTime;
+    }
+    this.activeStreamer?.deferAudio(this.nextMediaTime, now);
   }
 
   public streamAudio(input: Buffer) {
@@ -293,9 +304,9 @@ export class MediaTransport {
 
   public planAudioStart() {
     const now = performance.now();
-    this.audioTimeOrigin ??= now;
+    this.presentationOrigin ??= now;
     return {
-      presentationTime: Math.max(now, this.nextAudioTime ?? now),
+      presentationTime: Math.max(now, this.nextMediaTime ?? now),
       marker:
         this.audioMarkerAfter !== undefined && now > this.audioMarkerAfter,
     };
@@ -307,27 +318,34 @@ export class MediaTransport {
     }
   }
 
-  private audioTicks(time: number, origin: number) {
-    return Math.round(
-      ((time - origin) * this.codec.timestampInterval) / audioFrameDuration,
-    );
+  private timestampAt(presentationTime: number, ticksPerMillisecond: number) {
+    this.presentationOrigin ??= presentationTime;
+    this.ticksPerMillisecond ??= ticksPerMillisecond;
+    const timestamp =
+      this.timestampOrigin +
+      (presentationTime - this.presentationOrigin) * this.ticksPerMillisecond;
+    if (this.ticksPerMillisecond !== ticksPerMillisecond) {
+      // Anchor the new payload clock using the previous rate at the switch.
+      this.timestampOrigin = timestamp;
+      this.presentationOrigin = presentationTime;
+      this.ticksPerMillisecond = ticksPerMillisecond;
+    }
+    return Math.round(timestamp) >>> 0;
   }
 
   public sendAudio(
     pcm: Buffer,
-    presentationTime = this.nextAudioTime ?? performance.now(),
+    presentationTime = this.nextMediaTime ?? performance.now(),
     marker = false,
   ) {
     if (!this.ready()) {
       return;
     }
     const payload = this.encoder.encode(pcm);
-    this.audioTimeOrigin ??= presentationTime;
-    const origin = this.audioTimeOrigin;
-    const elapsedTicks =
-      this.audioTicks(presentationTime, origin) -
-      this.audioTicks(this.nextAudioTime ?? origin, origin);
-    const timestamp = (this.timestamp + elapsedTicks) % 2 ** 32;
+    const timestamp = this.timestampAt(
+      presentationTime,
+      this.codec.timestampInterval / audioFrameDuration,
+    );
     const header: RtpHeader = {
       marker,
       payloadType: this.codec.id,
@@ -337,9 +355,8 @@ export class MediaTransport {
     };
     this.send(this.srtpSession!.encrypt(payload, header));
     this.sequenceNumber = (this.sequenceNumber + 1) % 65536;
-    this.timestamp = (timestamp + this.codec.timestampInterval) % 2 ** 32;
-    this.nextAudioTime = presentationTime + audioFrameDuration;
-    this.audioMarkerAfter = this.nextAudioTime;
+    this.nextMediaTime = presentationTime + audioFrameDuration;
+    this.audioMarkerAfter = this.nextMediaTime;
   }
 
   public dispose() {
@@ -377,7 +394,11 @@ export class Streamer extends EventEmitter<StreamerEventMap> {
   private media: MediaTransport;
   private buffer: Buffer;
   private originalBuffer: Buffer;
-  private timeout?: ReturnType<typeof setTimeout>;
+  private pending?: {
+    timeout: ReturnType<typeof setTimeout>;
+    presentationTime: number;
+    marker: boolean;
+  };
 
   public constructor(media: MediaTransport, buffer: Buffer) {
     super();
@@ -405,7 +426,7 @@ export class Streamer extends EventEmitter<StreamerEventMap> {
   }
 
   public pause() {
-    if (this.timeout === undefined) {
+    if (!this.pending) {
       return;
     }
     this.paused = true;
@@ -425,8 +446,8 @@ export class Streamer extends EventEmitter<StreamerEventMap> {
   }
 
   private cancelTimeout() {
-    clearTimeout(this.timeout);
-    this.timeout = undefined;
+    clearTimeout(this.pending?.timeout);
+    this.pending = undefined;
   }
 
   private beginPlayback() {
@@ -438,19 +459,41 @@ export class Streamer extends EventEmitter<StreamerEventMap> {
     this.schedulePacket(presentationTime, marker);
   }
 
+  public deferAudio(presentationTime: number, now: number) {
+    if (!this.pending || this.finished) {
+      return;
+    }
+
+    const { presentationTime: pendingTime, marker } = this.pending;
+    this.cancelTimeout();
+    const expiredFrames = Math.max(
+      0,
+      Math.floor((now - pendingTime) / audioFrameDuration),
+    );
+    this.buffer = this.buffer.subarray(expiredFrames * this.media.packetSize);
+    if (this.finished) {
+      if (!marker) {
+        this.media.endExpiredAudio(presentationTime);
+      }
+      this.schedulePacket(now);
+      return;
+    }
+    this.schedulePacket(presentationTime, marker);
+  }
+
   private schedulePacket(presentationTime: number, marker = false) {
     const delay = Math.ceil(presentationTime - performance.now());
     const timeout = setTimeout(
       () => {
-        if (this.timeout !== timeout) {
+        if (this.pending?.timeout !== timeout) {
           return;
         }
-        this.timeout = undefined;
+        this.pending = undefined;
         this.sendPacket(presentationTime, marker);
       },
       Math.max(0, delay),
     );
-    this.timeout = timeout;
+    this.pending = { timeout, presentationTime, marker };
   }
 
   private finish() {

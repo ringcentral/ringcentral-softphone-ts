@@ -627,6 +627,148 @@ describe("CallSession lifecycle", () => {
     softphone.revoke();
   });
 
+  test.each([
+    ["PCMU/8000", 0, 160, 160],
+    ["OPUS/16000", 109, 640, 320],
+    ["OPUS/48000/2", 111, 3840, 960],
+  ] as const)(
+    "reserves a digit on the %s timeline and resumes the next audio frame",
+    async (codec, payloadType, packetSize, frameTicks) => {
+      vi.useFakeTimers();
+      randomInt
+        .mockReturnValueOnce(65535)
+        .mockReturnValueOnce(2 ** 32 - frameTicks)
+        .mockReturnValueOnce(123);
+      const inviteSdp = sdp().replace("RTP/SAVP 0", `RTP/SAVP ${payloadType}`);
+      const { session, request, socket, softphone } =
+        await createAnsweredSession({ codec, inviteSdp });
+      request.mockResolvedValue(signalingMessage());
+      const remote = createRemoteSrtpSession(session.sdp);
+      const frames = [1, 2, 3].map((value) => Buffer.alloc(packetSize, value));
+      socket.send.mockClear();
+
+      const streamer = session.streamAudio(Buffer.concat(frames));
+      const finished = vi.fn();
+      streamer.once("finished", finished);
+      await vi.advanceTimersByTimeAsync(5);
+      session.sendDTMF("5");
+      const supplied: RtpPacket = {
+        header: {
+          marker: true,
+          payloadType: 110,
+          sequenceNumber: 400,
+          timestamp: 912_345,
+          ssrc: 456,
+        },
+        payload: Buffer.from("caller RTP"),
+      };
+      session.sendPacket(supplied);
+      await vi.advanceTimersByTimeAsync(114);
+      expect(socket.send).toHaveBeenCalledTimes(8);
+      await vi.advanceTimersByTimeAsync(21);
+
+      const calls = socket.send.mock.calls;
+      const packets = calls.map(([packet]) => remote.decrypt(packet)!);
+      expect(packets[7]).toEqual(supplied);
+      const generated = [...packets.slice(0, 7), ...packets.slice(8)];
+      expect(generated.map(({ header }) => header.timestamp)).toEqual([
+        2 ** 32 - frameTicks,
+        ...Array<number>(6).fill(0),
+        800,
+        800 + frameTicks,
+      ]);
+      expect(generated.map(({ header }) => header.sequenceNumber)).toEqual([
+        65535, 0, 1, 2, 3, 4, 5, 6, 7,
+      ]);
+      expect(
+        generated.slice(1, 7).map(({ header }) => header.payloadType),
+      ).toEqual(Array<number>(6).fill(101));
+      if (codec === "PCMU/8000") {
+        expect(
+          [generated[0], ...generated.slice(7)].map(({ payload }) => payload),
+        ).toEqual(frames);
+      }
+      expect(finished).toHaveBeenCalledOnce();
+
+      await session.hangup();
+      softphone.revoke();
+    },
+  );
+
+  test("skips expired audio when a digit arrives before the playback callback", async () => {
+    vi.useFakeTimers();
+    const epoch = Date.now();
+    let clockAdvance = 0;
+    vi.spyOn(performance, "now").mockImplementation(
+      () => Date.now() - epoch + clockAdvance,
+    );
+    const { session, request, socket, softphone } =
+      await createAnsweredSession();
+    request.mockResolvedValue(signalingMessage());
+    const remote = createRemoteSrtpSession(session.sdp);
+    const frames = [1, 2, 3, 4, 5].map((value) => Buffer.alloc(160, value));
+    socket.send.mockClear();
+
+    session.streamAudio(Buffer.concat(frames));
+    await vi.advanceTimersByTimeAsync(5);
+    clockAdvance = 60;
+    session.sendDTMF("5");
+    await vi.advanceTimersByTimeAsync(140);
+
+    const packets = socket.send.mock.calls.map(
+      ([packet]) => remote.decrypt(packet)!,
+    );
+    const audio = packets.filter(({ header }) => header.payloadType === 0);
+    expect(audio.map(({ payload }) => payload)).toEqual([
+      frames[0],
+      frames[3],
+      frames[4],
+    ]);
+    expect(
+      audio.map(
+        ({ header }) => (header.timestamp - audio[0].header.timestamp) >>> 0,
+      ),
+    ).toEqual([0, 1320, 1480]);
+
+    await session.hangup();
+    softphone.revoke();
+  });
+
+  test("accounts for idle before consecutive DTMF digits and reserves each slot once", async () => {
+    vi.useFakeTimers();
+    const { session, request, socket, softphone } =
+      await createAnsweredSession();
+    request.mockResolvedValue(signalingMessage());
+    const remote = createRemoteSrtpSession(session.sdp);
+    socket.send.mockClear();
+
+    session.streamAudio(Buffer.alloc(160, 1));
+    await vi.advanceTimersByTimeAsync(1_000);
+    session.sendDTMF("5");
+    session.sendDTMF("6");
+    session.streamAudio(Buffer.alloc(160, 2));
+    await vi.advanceTimersByTimeAsync(199);
+    expect(socket.send).toHaveBeenCalledTimes(13);
+    await vi.advanceTimersByTimeAsync(1);
+
+    const packets = socket.send.mock.calls.map(
+      ([packet]) => remote.decrypt(packet)!,
+    );
+    expect(
+      packets.map(
+        ({ header }) => (header.timestamp - packets[0].header.timestamp) >>> 0,
+      ),
+    ).toEqual([
+      0,
+      ...Array<number>(6).fill(8_000),
+      ...Array<number>(6).fill(8_800),
+      9_600,
+    ]);
+    expect(packets.at(-1)?.payload).toEqual(Buffer.alloc(160, 2));
+    await session.hangup();
+    softphone.revoke();
+  });
+
   test("keeps encrypted media counters and local hold across an update", async () => {
     vi.useFakeTimers();
     const fixture = await createAnsweredSession();

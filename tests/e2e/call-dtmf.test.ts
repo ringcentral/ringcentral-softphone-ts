@@ -1,4 +1,5 @@
 import { once } from "node:events";
+import { setTimeout as sleep } from "node:timers/promises";
 import { describe, expect, test } from "vitest";
 
 import Softphone, {
@@ -7,6 +8,12 @@ import Softphone, {
   type OutboundCallSession,
   type SoftphoneOptions,
 } from "../../src/index.js";
+import {
+  analyzeTone,
+  expectRecognizedTone,
+  generateTone,
+  minNonSilentSeconds,
+} from "./tone.js";
 
 const requiredEnv = (key: string) => {
   const value = process.env[key];
@@ -41,17 +48,11 @@ const hangUpBestEffort = async (session: CallSession | undefined) => {
 };
 
 describe("E2E call DTMF", () => {
-  test("caller and callee exchange simultaneous DTMF in a real call", async () => {
+  test("exchanges DTMF before, during and after playback on a real call", async () => {
     const callerOptions = sipConfigFromPrefix("SIP_A");
     const calleeOptions = sipConfigFromPrefix("SIP_B");
     const caller = new Softphone(callerOptions);
     const callee = new Softphone(calleeOptions);
-    const inboundCallPromise = (
-      once(callee, "invite") as Promise<[InboundInvite]>
-    ).then(async ([invite]) => ({
-      invite,
-      session: await callee.answer(invite),
-    }));
     let outboundSession: OutboundCallSession | undefined;
     let inboundSession: CallSession | undefined;
     let callFinished = false;
@@ -59,12 +60,24 @@ describe("E2E call DTMF", () => {
     try {
       await Promise.all([caller.register(), callee.register()]);
 
-      const outbound = await caller.call(calleeOptions.username);
-      outboundSession = outbound;
-      const answeredPromise = once(outbound, "answered");
-      const { session: inbound } = await inboundCallPromise;
-      inboundSession = inbound;
-      await answeredPromise;
+      const signal = AbortSignal.timeout(EXCHANGE_DEADLINE_MS);
+      const inboundAnswered = async () => {
+        const [invite] = (await once(callee, "invite", { signal })) as [
+          InboundInvite,
+        ];
+        inboundSession = await callee.answer(invite);
+        return inboundSession;
+      };
+      const outboundAnswered = async () => {
+        const outbound = await caller.call(calleeOptions.username);
+        outboundSession = outbound;
+        await once(outbound, "answered", { signal });
+        return outbound;
+      };
+      const [inbound, outbound] = await Promise.all([
+        inboundAnswered(),
+        outboundAnswered(),
+      ]);
 
       let callerReceived = "";
       let calleeReceived = "";
@@ -124,6 +137,72 @@ describe("E2E call DTMF", () => {
       } finally {
         clearTimeout(deadlineTimer);
       }
+
+      let receivedAudio: Buffer[] = [];
+      inbound.on("audio", (audio) => receivedAudio.push(audio));
+      let chunksAtDuringDigit: number | undefined;
+      inbound.on("dtmf", (digit) => {
+        if (digit === "3") {
+          chunksAtDuringDigit = receivedAudio.length;
+        }
+      });
+      const firstTone = generateTone(440);
+      let firstClipFinished = false;
+      outbound
+        .streamAudio(Buffer.concat([firstTone, firstTone]))
+        .once("finished", () => {
+          firstClipFinished = true;
+        });
+      await expect
+        .poll(() => analyzeTone(receivedAudio).nonSilentSeconds, {
+          timeout: EXCHANGE_DEADLINE_MS,
+        })
+        .toBeGreaterThan(0);
+      expect(firstClipFinished).toBe(false);
+      outbound.sendDTMF("3");
+      await expect
+        .poll(() => calleeReceived, { timeout: EXCHANGE_DEADLINE_MS })
+        .toBe(`${CALLER_SEQUENCE}3`);
+      expect(chunksAtDuringDigit).toBeGreaterThan(0);
+      const chunksBeforeDigit = chunksAtDuringDigit!;
+      await expect
+        .poll(
+          () =>
+            analyzeTone(receivedAudio.slice(chunksBeforeDigit))
+              .nonSilentSeconds,
+          { timeout: EXCHANGE_DEADLINE_MS },
+        )
+        .toBeGreaterThanOrEqual(minNonSilentSeconds);
+      expectRecognizedTone(
+        analyzeTone(receivedAudio.slice(chunksBeforeDigit)),
+        440,
+      );
+      await expect
+        .poll(() => firstClipFinished, { timeout: EXCHANGE_DEADLINE_MS })
+        .toBe(true);
+      expectRecognizedTone(analyzeTone(receivedAudio), 440);
+
+      await sleep(500);
+      outbound.sendDTMF("4");
+      await expect
+        .poll(() => calleeReceived, { timeout: EXCHANGE_DEADLINE_MS })
+        .toBe(`${CALLER_SEQUENCE}34`);
+      receivedAudio = [];
+      let secondClipFinished = false;
+      outbound.streamAudio(generateTone(880)).once("finished", () => {
+        secondClipFinished = true;
+      });
+      await expect
+        .poll(() => secondClipFinished, { timeout: EXCHANGE_DEADLINE_MS })
+        .toBe(true);
+      await expect
+        .poll(() => analyzeTone(receivedAudio).nonSilentSeconds, {
+          timeout: EXCHANGE_DEADLINE_MS,
+        })
+        .toBeGreaterThanOrEqual(minNonSilentSeconds);
+      expectRecognizedTone(analyzeTone(receivedAudio), 880);
+      expect(calleeReceived).toBe(`${CALLER_SEQUENCE}34`);
+      expect(callerReceived).toBe(CALLEE_SEQUENCE);
 
       const outboundDisposed = once(outbound, "disposed");
       const inboundDisposed = once(inbound, "disposed");

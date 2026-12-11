@@ -211,7 +211,7 @@ test.each(["inbound", "outbound"] as const)(
       expect(next).toMatchObject({
         ssrc: previous.ssrc,
         sequenceNumber: (previous.sequenceNumber + 7) % 65536,
-        timestamp: (previous.timestamp + 1760) % 2 ** 32,
+        timestamp: (previous.timestamp + 960) % 2 ** 32,
       });
       previous = next;
     };

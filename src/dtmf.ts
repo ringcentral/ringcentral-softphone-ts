@@ -14,8 +14,17 @@ export const phoneChars = [
 ] as const;
 export type DtmfChar = (typeof phoneChars)[number];
 
+export const duration = 100;
+export const ticksPerMillisecond = 8;
+
+const endPayload = 0x00860000 | (duration * ticksPerMillisecond);
 const payloads = [
-  0x00060000, 0x000600a0, 0x00060140, 0x00860320, 0x00860320, 0x00860320,
+  0x00060000,
+  0x000600a0,
+  0x00060140,
+  endPayload,
+  endPayload,
+  endPayload,
 ];
 
 export const charToPayloads = (char: string) => {

@@ -99,6 +99,9 @@ frames skipped this way.
 
 ## Send DTMF
 
+A digit reserves 100 ms on the call’s RTP timeline. If a clip is playing, it
+continues from its next unsent frame after the digit.
+
 DTMF characters are limited to `0-9`, `*`, and `#`. Send one character
 immediately:
 
