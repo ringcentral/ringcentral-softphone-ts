@@ -316,6 +316,68 @@ describe("CallSession lifecycle", () => {
     fixture.softphone.revoke();
   });
 
+  test("allows only one streamer per call, including while paused", async () => {
+    vi.useFakeTimers();
+    const { session, request, socket, softphone } =
+      await createAnsweredSession();
+    request.mockResolvedValue(signalingMessage());
+    const remote = createRemoteSrtpSession(session.sdp);
+    const oldClip = Buffer.alloc(320, 1);
+    const clip = Buffer.alloc(320, 2);
+    socket.send.mockClear();
+    const older = session.streamAudio(oldClip);
+
+    await vi.advanceTimersByTimeAsync(5);
+    older.stop();
+    const current = session.streamAudio(clip);
+    await vi.advanceTimersByTimeAsync(15);
+
+    expect(
+      socket.send.mock.calls.map(([packet]) => remote.decrypt(packet)?.payload),
+    ).toEqual([oldClip.subarray(0, 160), clip.subarray(0, 160)]);
+    expect(() => session.streamAudio(clip)).toThrow("already streaming audio");
+    expect(() => older.start()).toThrow("already streaming audio");
+
+    current.pause();
+    expect(() => session.streamAudio(clip)).toThrow("already streaming audio");
+    expect(() => older.start()).toThrow("already streaming audio");
+
+    current.stop();
+    expect(() => older.start()).not.toThrow();
+    await session.hangup();
+    softphone.revoke();
+  });
+
+  test("chains clips from finished and cancels pending audio on hangup", async () => {
+    vi.useFakeTimers();
+    const { session, request, socket, softphone } =
+      await createAnsweredSession();
+    request.mockResolvedValue(signalingMessage());
+    const remote = createRemoteSrtpSession(session.sdp);
+    const firstClip = Buffer.alloc(160, 1);
+    const secondClip = Buffer.alloc(320, 2);
+    socket.send.mockClear();
+    const first = session.streamAudio(firstClip);
+    const startSecond = vi.fn(() => {
+      session.streamAudio(secondClip);
+      first.stop();
+      expect(() => session.streamAudio(firstClip)).toThrow(
+        "already streaming audio",
+      );
+    });
+    first.once("finished", startSecond);
+
+    await vi.advanceTimersByTimeAsync(1);
+    expect(startSecond).toHaveBeenCalledOnce();
+    expect(
+      socket.send.mock.calls.map(([packet]) => remote.decrypt(packet)?.payload),
+    ).toEqual([firstClip, secondClip.subarray(0, 160)]);
+    await session.hangup();
+    await vi.advanceTimersByTimeAsync(20);
+    expect(socket.send).toHaveBeenCalledTimes(2);
+    softphone.revoke();
+  });
+
   test("keeps encrypted media counters and local hold across an update", async () => {
     vi.useFakeTimers();
     const fixture = await createAnsweredSession();

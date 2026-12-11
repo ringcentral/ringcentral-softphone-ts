@@ -57,9 +57,27 @@ const streamer = callSession.streamAudio(fs.readFileSync("audio.raw"));
 streamer.once("finished", () => console.log("Audio sent"));
 ```
 
-`pause()` keeps the current position, `resume()` continues a paused run,
-`stop()` ends it without emitting `finished`, and `start()` restarts the
-original buffer.
+A call allows one streamer at a time. A second `streamAudio()` or a `start()`
+on another streamer throws synchronously while the current streamer is playing
+or paused. Each call has its own playback slot.
+
+`pause()` keeps both the current position and the playback slot, and `resume()`
+continues the paused run. `stop()` ends playback and frees the slot without
+emitting `finished`. `start()` restarts the original buffer.
+
+The slot is free when `finished` is emitted, so the listener can start the next
+clip:
+
+```ts
+const first = callSession.streamAudio(fs.readFileSync("first.raw"));
+first.once("finished", () => {
+  callSession.streamAudio(fs.readFileSync("second.raw"));
+});
+```
+
+To replace the current clip immediately, call its `stop()` before calling
+`streamAudio()` again. To play sounds simultaneously, mix the PCM in your
+application and pass the mixed buffer in the selected codec's input format.
 
 Call these synchronous controls later in response to application state; they
 are not a sequence:

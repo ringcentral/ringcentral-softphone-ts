@@ -157,6 +157,12 @@ streamer.once("finished", () => console.log("Audio sent"));
 
 Streaming starts automatically. Use `pause()`, `resume()`, `stop()`, and `start()`
 to control playback. Pause the streamer during hold and resume after unholding.
+Each call allows one streamer at a time, including while paused. Starting a
+different streamer throws synchronously. Start the next clip from a `finished`
+listener, or call `stop()` before replacing the current clip. To play clips
+simultaneously, mix their PCM first and stream the result as one buffer in the
+selected codec's input format.
+
 The SDK does not resample or convert files. RingCentral calls do not guarantee
 end-to-end stereo separation. See the
 [audio guide](https://ringcentral.github.io/ringcentral-softphone-ts/guides/audio/)

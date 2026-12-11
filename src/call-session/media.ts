@@ -138,6 +138,7 @@ export class MediaTransport {
   private remoteDirection = "a=sendrecv";
   private remoteKey?: string;
   private disposedState = false;
+  private activeStreamer?: Streamer;
 
   private constructor(codec: Codec, socket: dgram.Socket, localPort: number) {
     this.codec = codec;
@@ -266,6 +267,19 @@ export class MediaTransport {
     return streamer;
   }
 
+  public claimStreamer(streamer: Streamer) {
+    if (this.activeStreamer && this.activeStreamer !== streamer) {
+      throw new Error("This call is already streaming audio");
+    }
+    this.activeStreamer = streamer;
+  }
+
+  public releaseStreamer(streamer: Streamer) {
+    if (this.activeStreamer === streamer) {
+      this.activeStreamer = undefined;
+    }
+  }
+
   public sendPacket(packet: RtpPacket) {
     if (this.ready()) {
       this.send(this.srtpSession!.encrypt(packet.payload, packet.header));
@@ -294,6 +308,7 @@ export class MediaTransport {
       return false;
     }
     this.disposedState = true;
+    this.activeStreamer?.stop();
     this.socket.removeAllListeners();
     this.socket.close();
     return true;
@@ -333,10 +348,11 @@ export class Streamer extends EventEmitter<StreamerEventMap> {
   }
 
   public start() {
-    this.cancelTimeout();
     if (this.media.disposed) {
       return;
     }
+    this.media.claimStreamer(this);
+    this.cancelTimeout();
     this.buffer = this.originalBuffer;
     this.paused = false;
     this.schedulePacket();
@@ -346,6 +362,7 @@ export class Streamer extends EventEmitter<StreamerEventMap> {
     this.cancelTimeout();
     this.paused = false;
     this.buffer = Buffer.alloc(0);
+    this.media.releaseStreamer(this);
   }
 
   public pause() {
@@ -374,10 +391,19 @@ export class Streamer extends EventEmitter<StreamerEventMap> {
   }
 
   private schedulePacket(delay = 0) {
-    this.timeout = setTimeout(() => {
+    const timeout = setTimeout(() => {
+      if (this.timeout !== timeout) {
+        return;
+      }
       this.timeout = undefined;
       this.sendPacket();
     }, delay);
+    this.timeout = timeout;
+  }
+
+  private finish() {
+    this.stop();
+    this.emit("finished");
   }
 
   private sendPacket() {
@@ -385,7 +411,7 @@ export class Streamer extends EventEmitter<StreamerEventMap> {
       return;
     }
     if (this.finished) {
-      this.emit("finished");
+      this.finish();
       return;
     }
 
@@ -395,7 +421,7 @@ export class Streamer extends EventEmitter<StreamerEventMap> {
       return;
     }
     if (this.finished) {
-      this.emit("finished");
+      this.finish();
     } else {
       this.schedulePacket(20);
     }
