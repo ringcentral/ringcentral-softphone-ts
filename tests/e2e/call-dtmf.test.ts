@@ -85,10 +85,12 @@ const onLiveCall = async (
 
     await verify(outbound, inbound);
 
-    const outboundDisposed = once(outbound, "disposed");
-    const inboundDisposed = once(inbound, "disposed");
-    await outbound.hangup();
-    await Promise.all([outboundDisposed, inboundDisposed]);
+    const disposalSignal = AbortSignal.timeout(EXCHANGE_DEADLINE_MS);
+    await Promise.all([
+      once(outbound, "disposed", { signal: disposalSignal }),
+      once(inbound, "disposed", { signal: disposalSignal }),
+      outbound.hangup(),
+    ]);
     callFinished = true;
   } finally {
     if (!callFinished) {

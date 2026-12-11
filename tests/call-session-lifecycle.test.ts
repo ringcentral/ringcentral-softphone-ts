@@ -460,6 +460,59 @@ describe("CallSession lifecycle", () => {
     softphone.revoke();
   });
 
+  test.each([
+    ["chains inside finished", false],
+    ["starts independently after finished", true],
+  ] as const)(
+    "distinguishes idle gaps when playback %s",
+    async (_name, marker) => {
+      vi.useFakeTimers();
+      const epoch = Date.now();
+      let clockAdvance = 0;
+      vi.spyOn(performance, "now").mockImplementation(
+        () => Date.now() - epoch + clockAdvance,
+      );
+      const { session, request, socket, softphone } =
+        await createAnsweredSession();
+      request.mockResolvedValue(signalingMessage());
+      const remote = createRemoteSrtpSession(session.sdp);
+      socket.send.mockClear();
+
+      const nextClip = Buffer.alloc(160, 2);
+      const streamer = session.streamAudio(Buffer.alloc(320, 1));
+      const finished = vi.fn(() => {
+        if (!marker) {
+          clockAdvance += 1;
+          session.streamAudio(nextClip);
+        }
+      });
+      streamer.once("finished", finished);
+      await vi.advanceTimersByTimeAsync(0);
+      clockAdvance = 80;
+      await vi.advanceTimersByTimeAsync(20);
+      expect(finished).toHaveBeenCalledOnce();
+      if (marker) {
+        await vi.advanceTimersByTimeAsync(10);
+        session.streamAudio(nextClip);
+      }
+      await vi.advanceTimersByTimeAsync(1);
+
+      const packets = socket.send.mock.calls.map(
+        ([packet]) => remote.decrypt(packet)!,
+      );
+      expect(packets.map(({ header }) => header.marker)).toEqual([
+        false,
+        marker,
+      ]);
+      expect(
+        (packets[1].header.timestamp - packets[0].header.timestamp) >>> 0,
+      ).toBe(marker ? 880 : 808);
+      expect(packets[1].payload).toEqual(nextClip);
+      await session.hangup();
+      softphone.revoke();
+    },
+  );
+
   test("retains planned time through jitter and skips expired audio slots", async () => {
     vi.useFakeTimers();
     // Advance the presentation clock while timer callbacks are held.

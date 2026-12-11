@@ -139,6 +139,7 @@ export class MediaTransport {
   private ticksPerMillisecond?: number;
   private nextMediaTime?: number;
   private audioMarkerAfter?: number;
+  private chainingExpiredAudio = false;
   private ssrc = randomInt(2 ** 32);
   private started = false;
   private remoteDirection = "a=sendrecv";
@@ -308,13 +309,24 @@ export class MediaTransport {
     return {
       presentationTime: Math.max(now, this.nextMediaTime ?? now),
       marker:
-        this.audioMarkerAfter !== undefined && now > this.audioMarkerAfter,
+        !this.chainingExpiredAudio &&
+        this.audioMarkerAfter !== undefined &&
+        now > this.audioMarkerAfter,
     };
   }
 
   public endExpiredAudio(endTime: number) {
     if (this.audioMarkerAfter !== undefined) {
       this.audioMarkerAfter = endTime;
+    }
+  }
+
+  public chainExpiredAudio(emitFinished: () => void) {
+    this.chainingExpiredAudio = true;
+    try {
+      emitFinished();
+    } finally {
+      this.chainingExpiredAudio = false;
     }
   }
 
@@ -520,11 +532,12 @@ export class Streamer extends EventEmitter<StreamerEventMap> {
     const frameTime = presentationTime + expiredFrames * audioFrameDuration;
     this.buffer = this.buffer.subarray(expiredFrames * packetSize);
     if (this.finished) {
-      // This wakeup was part of active playback, even when its buffer is spent.
-      if (!marker) {
-        this.media.endExpiredAudio(frameTime + audioFrameDuration);
+      if (marker) {
+        this.finish();
+      } else {
+        // A synchronous continuation belongs to the same delayed wakeup.
+        this.media.chainExpiredAudio(() => this.finish());
       }
-      this.finish();
       return;
     }
 
